@@ -1,0 +1,527 @@
+{
+  "name": "03 - Inventory Monitoring",
+  "nodes": [
+
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-daily-check",
+      "name": "Schedule: Daily Stock Check (8 AM)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 200]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  id,\n  sku,\n  name,\n  category,\n  quantity,\n  low_stock_threshold,\n  units_short,\n  price,\n  updated_at\nFROM v_low_stock_products\nORDER BY units_short DESC, sku",
+        "options": {}
+      },
+      "id": "pg-fetch-low-stock",
+      "name": "Postgres: Fetch Low Stock Products",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 200],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-any-low-stock",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-low-stock-found",
+      "name": "IF: Any Low Stock Items?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 200]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Format low-stock summary for notification ─────────────────\nconst items = $input.all().map(i => i.json);\n\nconst lines = items.map(p =>\n  `  • [${p.sku}] ${p.name} — ${p.quantity} remaining (threshold: ${p.low_stock_threshold}, short by ${p.units_short})`\n);\n\nconst criticalItems = items.filter(p => p.quantity === 0);\nconst criticalLines = criticalItems.map(p => `  ⚠ OUT OF STOCK: [${p.sku}] ${p.name}`);\n\nconst subject = `[Inventory Alert] ${items.length} product(s) are low on stock`;\nconst body = [\n  `Daily Inventory Check — ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`,\n  '',\n  criticalItems.length > 0\n    ? `CRITICAL - Out of Stock (${criticalItems.length} items):\\n${criticalLines.join('\\n')}\\n`\n    : '',\n  `Low Stock Items (${items.length} items):`,\n  lines.join('\\n'),\n  '',\n  'Please reorder the items above to avoid stockouts.',\n  'View full report: GET /webhook/inventory/stock/report'\n].filter(Boolean).join('\\n');\n\nreturn [{ json: {\n  total_low_stock: items.length,\n  total_out_of_stock: criticalItems.length,\n  items,\n  notification: { subject, body, type: 'email' }\n}}];"
+      },
+      "id": "code-format-low-stock",
+      "name": "Code: Format Low Stock Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 140]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/inventory/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'email', event: 'daily_low_stock_alert', recipient: $env.ADMIN_EMAIL, subject: $json.notification.subject, body: $json.notification.body }) }}",
+        "options": {}
+      },
+      "id": "http-send-email-alert",
+      "name": "HTTP: Send Email Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 80]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/inventory/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'slack', event: 'daily_low_stock_alert', recipient: $env.SLACK_CHANNEL || '#inventory-alerts', subject: $('Code: Format Low Stock Alert').first().json.notification.subject, body: $('Code: Format Low Stock Alert').first().json.notification.body }) }}",
+        "options": {}
+      },
+      "id": "http-send-slack-alert",
+      "name": "HTTP: Send Slack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 200]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO notification_logs\n  (type, event, recipient, subject, body, status)\nVALUES\n  ('email', 'daily_low_stock_alert', $1, $2, $3, 'sent')",
+        "options": {
+          "queryReplacement": "={{ [\n  $env.ADMIN_EMAIL,\n  $('Code: Format Low Stock Alert').first().json.notification.subject,\n  $('Code: Format Low Stock Alert').first().json.notification.body\n] }}"
+        }
+      },
+      "id": "pg-log-alert",
+      "name": "Postgres: Log Alert Sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 140],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// No low-stock items found — log a clean health check\nreturn [{ json: {\n  status: 'healthy',\n  message: 'All products are adequately stocked.',\n  checked_at: new Date().toISOString()\n}}];"
+      },
+      "id": "code-all-stock-ok",
+      "name": "Code: Log All Stock OK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO notification_logs (type, event, subject, body, status)\nVALUES ('webhook', 'daily_stock_check_ok', 'Stock check passed', $1, 'sent')",
+        "options": {
+          "queryReplacement": "={{ [$json.message + ' Checked at: ' + $json.checked_at] }}"
+        }
+      },
+      "id": "pg-log-health",
+      "name": "Postgres: Log Health Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1120, 300],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "inventory/stock/report",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-stock-report",
+      "name": "Webhook: Manual Stock Report",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 560],
+      "webhookId": "inv-stock-report-008"
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  p.category,\n  COUNT(*) FILTER (WHERE p.is_active)                            AS active_products,\n  SUM(p.quantity) FILTER (WHERE p.is_active)                     AS total_units,\n  SUM(p.quantity * p.price) FILTER (WHERE p.is_active)           AS inventory_value,\n  COUNT(*) FILTER (WHERE p.is_active AND p.quantity = 0)         AS out_of_stock_count,\n  COUNT(*) FILTER (WHERE p.is_active AND p.quantity > 0\n                     AND p.quantity <= p.low_stock_threshold)    AS low_stock_count\nFROM products p\nGROUP BY p.category\nORDER BY p.category",
+        "options": {}
+      },
+      "id": "pg-report-by-category",
+      "name": "Postgres: Report by Category",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 500],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) FILTER (WHERE is_active)                             AS total_active_products,\n  COUNT(*) FILTER (WHERE is_active AND quantity = 0)            AS total_out_of_stock,\n  COUNT(*) FILTER (WHERE is_active AND quantity > 0\n                    AND quantity <= low_stock_threshold)         AS total_low_stock,\n  ROUND(SUM(quantity * price) FILTER (WHERE is_active)::numeric, 2) AS total_inventory_value,\n  SUM(quantity) FILTER (WHERE is_active)                        AS total_units_in_stock\nFROM products",
+        "options": {}
+      },
+      "id": "pg-report-summary",
+      "name": "Postgres: Report Summary Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 620],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM v_low_stock_products LIMIT 50",
+        "options": {}
+      },
+      "id": "pg-report-low-stock-list",
+      "name": "Postgres: Low Stock Product List",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 740],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  DATE_TRUNC('day', created_at) AS date,\n  action,\n  COUNT(*) AS event_count,\n  SUM(ABS(quantity_change)) AS total_units_moved\nFROM inventory_logs\nWHERE created_at >= NOW() - INTERVAL '30 days'\nGROUP BY 1, 2\nORDER BY 1 DESC, 2",
+        "options": {}
+      },
+      "id": "pg-report-activity",
+      "name": "Postgres: Activity Last 30 Days",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 860],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Assemble full stock report ───────────────────────────────\nconst summary    = $('Postgres: Report Summary Stats').first().json;\nconst categories = $('Postgres: Report by Category').all().map(i => i.json);\nconst lowStock   = $('Postgres: Low Stock Product List').all().map(i => i.json);\nconst activity   = $('Postgres: Activity Last 30 Days').all().map(i => i.json);\n\nreturn [{ json: {\n  success:    true,\n  statusCode: 200,\n  data: {\n    generated_at:  new Date().toISOString(),\n    summary: {\n      total_active_products:  parseInt(summary.total_active_products || 0),\n      total_out_of_stock:     parseInt(summary.total_out_of_stock || 0),\n      total_low_stock:        parseInt(summary.total_low_stock || 0),\n      total_inventory_value:  parseFloat(summary.total_inventory_value || 0),\n      total_units_in_stock:   parseInt(summary.total_units_in_stock || 0)\n    },\n    by_category:         categories,\n    low_stock_products:  lowStock,\n    activity_last_30d:   activity\n  }\n}}];"
+      },
+      "id": "code-assemble-report",
+      "name": "Code: Assemble Full Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 680]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-report-200",
+      "name": "Respond: Stock Report",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [940, 680]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inventory/stock/adjust",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-stock-adjust",
+      "name": "Webhook: Adjust Stock",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 1040],
+      "webhookId": "inv-stock-adjust-009"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate: Manual Stock Adjustment ───────────────────────\n// Used for stock takes, returns, damage write-offs, etc.\nconst body = $input.first().json.body || {};\nconst errors = [];\n\nif (!body.product_id && !body.sku)\n  errors.push('product_id or sku is required');\n\nif (body.quantity_change === undefined || isNaN(Number(body.quantity_change)))\n  errors.push('quantity_change (positive=add, negative=remove) is required');\n\nif (!body.reason || String(body.reason).trim() === '')\n  errors.push('reason is required (e.g. stock_take, damaged, returned)');\n\nif (errors.length > 0) {\n  return [{ json: { _error: true, statusCode: 400, error: 'Validation failed', details: errors }}];\n}\n\nconst validReasons = ['stock_take','damaged','returned','adjustment','found','expired'];\nconst reason = String(body.reason).trim().toLowerCase();\nif (!validReasons.includes(reason)) {\n  return [{ json: { _error: true, statusCode: 400, error: `Invalid reason. Must be one of: ${validReasons.join(', ')}`, details: [] }}];\n}\n\nreturn [{ json: {\n  _error:           false,\n  product_id:       body.product_id ? String(body.product_id).trim() : null,\n  sku:              body.sku ? String(body.sku).trim().toUpperCase() : null,\n  quantity_change:  Math.floor(Number(body.quantity_change)),\n  reason,\n  notes:            String(body.notes || '').trim(),\n  performed_by:     String(body.performed_by || 'api').trim()\n}}];"
+      },
+      "id": "code-validate-adjustment",
+      "name": "Code: Validate Stock Adjustment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 1040]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-adj-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-adj-valid",
+      "name": "IF: Adjustment Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 1040]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error, details: $json.details }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-adj-400",
+      "name": "Respond: Adjustment Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 960]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id FROM products WHERE\n  ($1::uuid IS NOT NULL AND id = $1::uuid)\n  OR ($2 IS NOT NULL AND sku = $2)\n  AND is_active = true\nLIMIT 1",
+        "options": {
+          "queryReplacement": "={{ [\n  $json.product_id,\n  $json.sku\n] }}"
+        }
+      },
+      "id": "pg-lookup-product-adj",
+      "name": "Postgres: Lookup Product for Adjustment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 1100],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-adj-found",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-adj-product-found",
+      "name": "IF: Product Found for Adjustment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 1100]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 404, error: 'Product not found' }) }}",
+        "options": { "responseCode": 404 }
+      },
+      "id": "respond-adj-404",
+      "name": "Respond: Product Not Found (Adj)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 1020]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM fn_update_stock($1::uuid, $2, 'adjustment', $3, NULL, $4, $5)",
+        "options": {
+          "queryReplacement": "={{ [\n  $json.id,\n  $('Code: Validate Stock Adjustment').first().json.quantity_change,\n  $('Code: Validate Stock Adjustment').first().json.reason,\n  $('Code: Validate Stock Adjustment').first().json.performed_by,\n  $('Code: Validate Stock Adjustment').first().json.notes\n] }}"
+        }
+      },
+      "id": "pg-apply-adjustment",
+      "name": "Postgres: Apply Stock Adjustment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 1180],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-adj-ok",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-adj-success",
+      "name": "IF: Adjustment Successful?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1560, 1180]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 422, error: $json.message }) }}",
+        "options": { "responseCode": 422 }
+      },
+      "id": "respond-adj-fail",
+      "name": "Respond: Adjustment Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1780, 1100]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 200, message: 'Stock adjusted successfully', data: { quantity_before: $json.quantity_before, quantity_after: $json.quantity_after, quantity_change: $('Code: Validate Stock Adjustment').first().json.quantity_change, is_low_stock: $json.is_low_stock } }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-adj-200",
+      "name": "Respond: Adjustment Applied",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1780, 1260]
+    }
+
+  ],
+
+  "connections": {
+    "Schedule: Daily Stock Check (8 AM)": {
+      "main": [[{ "node": "Postgres: Fetch Low Stock Products", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Fetch Low Stock Products": {
+      "main": [[{ "node": "IF: Any Low Stock Items?", "type": "main", "index": 0 }]]
+    },
+    "IF: Any Low Stock Items?": {
+      "main": [
+        [{ "node": "Code: Format Low Stock Alert", "type": "main", "index": 0 }],
+        [{ "node": "Code: Log All Stock OK",        "type": "main", "index": 0 }]
+      ]
+    },
+    "Code: Format Low Stock Alert": {
+      "main": [
+        [{ "node": "HTTP: Send Email Alert",  "type": "main", "index": 0 }],
+        [{ "node": "HTTP: Send Slack Alert",  "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP: Send Email Alert": {
+      "main": [[{ "node": "Postgres: Log Alert Sent", "type": "main", "index": 0 }]]
+    },
+    "HTTP: Send Slack Alert": {
+      "main": [[{ "node": "Postgres: Log Alert Sent", "type": "main", "index": 0 }]]
+    },
+    "Code: Log All Stock OK": {
+      "main": [[{ "node": "Postgres: Log Health Check", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: Manual Stock Report": {
+      "main": [
+        [{ "node": "Postgres: Report by Category",    "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Report Summary Stats",  "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Low Stock Product List", "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Activity Last 30 Days", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Report by Category":    { "main": [[{ "node": "Code: Assemble Full Report", "type": "main", "index": 0 }]] },
+    "Postgres: Report Summary Stats":  { "main": [[{ "node": "Code: Assemble Full Report", "type": "main", "index": 0 }]] },
+    "Postgres: Low Stock Product List": { "main": [[{ "node": "Code: Assemble Full Report", "type": "main", "index": 0 }]] },
+    "Postgres: Activity Last 30 Days": { "main": [[{ "node": "Code: Assemble Full Report", "type": "main", "index": 0 }]] },
+    "Code: Assemble Full Report": {
+      "main": [[{ "node": "Respond: Stock Report", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: Adjust Stock": {
+      "main": [[{ "node": "Code: Validate Stock Adjustment", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Stock Adjustment": {
+      "main": [[{ "node": "IF: Adjustment Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Adjustment Valid?": {
+      "main": [
+        [{ "node": "Respond: Adjustment Validation Error",     "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Lookup Product for Adjustment", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Lookup Product for Adjustment": {
+      "main": [[{ "node": "IF: Product Found for Adjustment?", "type": "main", "index": 0 }]]
+    },
+    "IF: Product Found for Adjustment?": {
+      "main": [
+        [{ "node": "Postgres: Apply Stock Adjustment",    "type": "main", "index": 0 }],
+        [{ "node": "Respond: Product Not Found (Adj)",    "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Apply Stock Adjustment": {
+      "main": [[{ "node": "IF: Adjustment Successful?", "type": "main", "index": 0 }]]
+    },
+    "IF: Adjustment Successful?": {
+      "main": [
+        [{ "node": "Respond: Adjustment Applied", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Adjustment Failed",  "type": "main", "index": 0 }]
+      ]
+    }
+  },
+
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "versionId": "im-workflow-v1-0",
+  "meta": { "instanceId": "local" },
+  "id": "workflow-inventory-monitoring",
+  "tags": [{ "name": "inventory" }, { "name": "monitoring" }]
+}

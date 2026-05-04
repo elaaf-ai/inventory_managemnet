@@ -1,0 +1,760 @@
+{
+  "name": "01 - Product Management",
+  "nodes": [
+
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inventory/products",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-create-product",
+      "name": "Webhook: Create Product",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 200],
+      "webhookId": "inv-create-product-001"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate & Sanitize: Create Product ──────────────────────\n// Reads body from the webhook, enforces required fields,\n// and normalises types before the data touches the database.\n\nconst body = $input.first().json.body || {};\nconst errors = [];\n\nif (!body.name || String(body.name).trim() === '')\n  errors.push('name is required');\n\nif (!body.sku || String(body.sku).trim() === '')\n  errors.push('sku is required');\n\nif (body.price === undefined || isNaN(Number(body.price)) || Number(body.price) < 0)\n  errors.push('price must be a non-negative number');\n\nif (body.quantity === undefined || isNaN(Number(body.quantity)) || Number(body.quantity) < 0)\n  errors.push('quantity must be a non-negative integer');\n\nif (errors.length > 0) {\n  return [{ json: {\n    _error: true,\n    statusCode: 400,\n    error: 'Validation failed',\n    details: errors\n  }}];\n}\n\nreturn [{ json: {\n  _error: false,\n  name:                String(body.name).trim(),\n  sku:                 String(body.sku).trim().toUpperCase(),\n  description:         String(body.description || '').trim(),\n  category:            String(body.category || 'Uncategorized').trim(),\n  price:               parseFloat(Number(body.price).toFixed(2)),\n  quantity:            Math.floor(Number(body.quantity)),\n  low_stock_threshold: Math.floor(Number(body.low_stock_threshold || 10))\n}}];"
+      },
+      "id": "code-validate-create",
+      "name": "Code: Validate Create Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 200]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-has-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-create-valid",
+      "name": "IF: Create Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error, details: $json.details }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-create-400",
+      "name": "Respond: Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 120]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id FROM products WHERE sku = $1",
+        "options": { "queryReplacement": "={{ $json.sku }}" }
+      },
+      "id": "pg-check-sku",
+      "name": "Postgres: Check SKU Exists",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 300],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-sku-dup",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-sku-dup",
+      "name": "IF: SKU Already Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 409, error: 'SKU already exists', sku: $('Code: Validate Create Input').first().json.sku }) }}",
+        "options": { "responseCode": 409 }
+      },
+      "id": "respond-sku-conflict",
+      "name": "Respond: SKU Conflict",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 220]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO products (sku, name, description, category, price, quantity, low_stock_threshold)\nVALUES ($1, $2, $3, $4, $5, $6, $7)\nRETURNING *",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Validate Create Input').first().json.sku,\n  $('Code: Validate Create Input').first().json.name,\n  $('Code: Validate Create Input').first().json.description,\n  $('Code: Validate Create Input').first().json.category,\n  $('Code: Validate Create Input').first().json.price,\n  $('Code: Validate Create Input').first().json.quantity,\n  $('Code: Validate Create Input').first().json.low_stock_threshold\n] }}"
+        }
+      },
+      "id": "pg-insert-product",
+      "name": "Postgres: Insert Product",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO inventory_logs\n  (product_id, product_sku, action, quantity_change, quantity_before, quantity_after, performed_by, notes)\nVALUES\n  ($1, $2, 'created', $3, 0, $3, 'api', 'Product created via API')",
+        "options": {
+          "queryReplacement": "={{ [\n  $json.id,\n  $json.sku,\n  $json.quantity\n] }}"
+        }
+      },
+      "id": "pg-log-create",
+      "name": "Postgres: Log Product Created",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1560, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 201, message: 'Product created successfully', data: $('Postgres: Insert Product').first().json }) }}",
+        "options": { "responseCode": 201 }
+      },
+      "id": "respond-create-201",
+      "name": "Respond: Product Created",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1780, 380]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "inventory/products",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-list-products",
+      "name": "Webhook: List Products",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 560],
+      "webhookId": "inv-list-products-002"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Build dynamic SQL for listing products ───────────────────\n// Supports optional query params: category, low_stock, search,\n// page (1-based), limit (max 100).\n\nconst q = $input.first().json.query || {};\nconst conditions = ['p.is_active = true'];\nconst params = [];\nlet idx = 1;\n\nif (q.category) {\n  conditions.push(`p.category = $${idx++}`);\n  params.push(String(q.category).trim());\n}\n\nif (q.low_stock === 'true' || q.low_stock === '1') {\n  conditions.push('p.quantity <= p.low_stock_threshold');\n}\n\nif (q.search) {\n  conditions.push(`(p.name ILIKE $${idx} OR p.sku ILIKE $${idx})`);\n  params.push(`%${String(q.search).trim()}%`);\n  idx++;\n}\n\nconst page  = Math.max(1, parseInt(q.page  || '1'));\nconst limit = Math.min(100, Math.max(1, parseInt(q.limit || '20')));\nconst offset = (page - 1) * limit;\n\nconst whereClause = conditions.join(' AND ');\n\nconst countQuery = `SELECT COUNT(*) AS total FROM products p WHERE ${whereClause}`;\nconst dataQuery  = `SELECT p.*, CASE WHEN p.quantity <= p.low_stock_threshold THEN true ELSE false END AS is_low_stock FROM products p WHERE ${whereClause} ORDER BY p.name ASC LIMIT ${limit} OFFSET ${offset}`;\n\nreturn [{ json: {\n  countQuery,\n  dataQuery,\n  params,\n  page,\n  limit,\n  offset\n}}];"
+      },
+      "id": "code-build-list-query",
+      "name": "Code: Build List Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 560]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.dataQuery }}",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "pg-fetch-products",
+      "name": "Postgres: Fetch Products",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 560],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Code: Build List Query').first().json.countQuery }}",
+        "options": {
+          "queryReplacement": "={{ $('Code: Build List Query').first().json.params }}"
+        }
+      },
+      "id": "pg-count-products",
+      "name": "Postgres: Count Products",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 680],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Format paginated product list response ───────────────────\nconst products = $('Postgres: Fetch Products').all().map(i => i.json);\nconst total    = parseInt($('Postgres: Count Products').first().json.total || 0);\nconst q        = $('Code: Build List Query').first().json;\n\nreturn [{ json: {\n  success:    true,\n  statusCode: 200,\n  data: {\n    products,\n    pagination: {\n      total,\n      page:        q.page,\n      limit:       q.limit,\n      total_pages: Math.ceil(total / q.limit)\n    }\n  }\n}}];"
+      },
+      "id": "code-format-list",
+      "name": "Code: Format Product List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 600]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-list-200",
+      "name": "Respond: Product List",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1120, 600]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "PUT",
+        "path": "inventory/products/update",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-update-product",
+      "name": "Webhook: Update Product",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 880],
+      "webhookId": "inv-update-product-003"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate & Sanitize: Update Product ─────────────────────\n// 'id' is required; all other fields are optional (PATCH-style).\n\nconst body = $input.first().json.body || {};\n\nif (!body.id || String(body.id).trim() === '') {\n  return [{ json: {\n    _error: true, statusCode: 400,\n    error: 'Validation failed', details: ['id is required']\n  }}];\n}\n\nconst updates = {};\nif (body.name        !== undefined) updates.name        = String(body.name).trim();\nif (body.description !== undefined) updates.description = String(body.description).trim();\nif (body.category    !== undefined) updates.category    = String(body.category).trim();\nif (body.price       !== undefined) {\n  if (isNaN(Number(body.price)) || Number(body.price) < 0)\n    return [{ json: { _error: true, statusCode: 400, error: 'price must be non-negative', details: [] }}];\n  updates.price = parseFloat(Number(body.price).toFixed(2));\n}\nif (body.low_stock_threshold !== undefined) {\n  if (isNaN(Number(body.low_stock_threshold)) || Number(body.low_stock_threshold) < 0)\n    return [{ json: { _error: true, statusCode: 400, error: 'low_stock_threshold must be non-negative', details: [] }}];\n  updates.low_stock_threshold = Math.floor(Number(body.low_stock_threshold));\n}\n\nif (Object.keys(updates).length === 0) {\n  return [{ json: { _error: true, statusCode: 400, error: 'No updatable fields provided', details: [] }}];\n}\n\n// Build SET clause dynamically\nconst setClauses = [];\nconst params = [];\nlet idx = 1;\nfor (const [col, val] of Object.entries(updates)) {\n  setClauses.push(`${col} = $${idx++}`);\n  params.push(val);\n}\nparams.push(String(body.id).trim());\nconst idIdx = idx;\n\nreturn [{ json: {\n  _error:    false,\n  id:        String(body.id).trim(),\n  setClause: setClauses.join(', '),\n  params,\n  idIdx,\n  updates\n}}];"
+      },
+      "id": "code-validate-update",
+      "name": "Code: Validate Update Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 880]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-update-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-update-valid",
+      "name": "IF: Update Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 880]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error, details: $json.details }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-update-400",
+      "name": "Respond: Update Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 800]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ `UPDATE products SET ${$json.setClause} WHERE id = $${$json.idIdx} AND is_active = true RETURNING *` }}",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "pg-update-product",
+      "name": "Postgres: Update Product",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 960],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-update-found",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-update-found",
+      "name": "IF: Product Found for Update?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 960]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 404, error: 'Product not found' }) }}",
+        "options": { "responseCode": 404 }
+      },
+      "id": "respond-update-404",
+      "name": "Respond: Product Not Found (Update)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 880]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO inventory_logs\n  (product_id, product_sku, action, quantity_change, quantity_before, quantity_after, performed_by, notes)\nVALUES ($1, $2, 'updated', 0, $3, $3, 'api', 'Product details updated via API')",
+        "options": {
+          "queryReplacement": "={{ [\n  $json.id,\n  $json.sku,\n  $json.quantity\n] }}"
+        }
+      },
+      "id": "pg-log-update",
+      "name": "Postgres: Log Product Update",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 1040],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 200, message: 'Product updated successfully', data: $('Postgres: Update Product').first().json }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-update-200",
+      "name": "Respond: Product Updated",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 1040]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "DELETE",
+        "path": "inventory/products/delete",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-delete-product",
+      "name": "Webhook: Delete Product",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 1220],
+      "webhookId": "inv-delete-product-004"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate: Delete Product ─────────────────────────────────\nconst body = $input.first().json.body || {};\n\nif (!body.id || String(body.id).trim() === '') {\n  return [{ json: {\n    _error: true, statusCode: 400,\n    error: 'id is required to delete a product'\n  }}];\n}\n\nreturn [{ json: { _error: false, id: String(body.id).trim() }}];"
+      },
+      "id": "code-validate-delete",
+      "name": "Code: Validate Delete Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 1220]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-delete-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-delete-valid",
+      "name": "IF: Delete Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 1220]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-delete-400",
+      "name": "Respond: Delete Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 1140]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  p.id, p.sku, p.is_active,\n  COUNT(CASE WHEN o.status IN ('pending','confirmed','shipped') THEN 1 END) AS active_order_count\nFROM products p\nLEFT JOIN order_items oi ON oi.product_id = p.id\nLEFT JOIN orders o       ON o.id = oi.order_id\nWHERE p.id = $1\nGROUP BY p.id, p.sku, p.is_active",
+        "options": { "queryReplacement": "={{ [$json.id] }}" }
+      },
+      "id": "pg-check-product-orders",
+      "name": "Postgres: Check Product & Active Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 1300],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-delete-found",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-delete-found",
+      "name": "IF: Product Found for Delete?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 1300]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 404, error: 'Product not found' }) }}",
+        "options": { "responseCode": 404 }
+      },
+      "id": "respond-delete-404",
+      "name": "Respond: Product Not Found (Delete)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 1220]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-has-orders",
+              "leftValue": "={{ parseInt($json.active_order_count) }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-has-active-orders",
+      "name": "IF: Has Active Orders?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 1380]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 409, error: 'Cannot delete product with active orders. Cancel or complete all active orders first.', active_order_count: parseInt($json.active_order_count) }) }}",
+        "options": { "responseCode": 409 }
+      },
+      "id": "respond-delete-conflict",
+      "name": "Respond: Cannot Delete (Has Orders)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 1300]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE products SET is_active = false WHERE id = $1 RETURNING id, sku, name",
+        "options": { "queryReplacement": "={{ [$('Code: Validate Delete Input').first().json.id] }}" }
+      },
+      "id": "pg-soft-delete",
+      "name": "Postgres: Soft Delete Product",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1560, 1460],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO inventory_logs\n  (product_id, product_sku, action, quantity_change, quantity_before, quantity_after, performed_by, notes)\nSELECT id, sku, 'deleted', -quantity, quantity, 0, 'api', 'Product soft-deleted via API'\nFROM products\nWHERE id = $1",
+        "options": { "queryReplacement": "={{ [$json.id] }}" }
+      },
+      "id": "pg-log-delete",
+      "name": "Postgres: Log Product Deleted",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 1460],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 200, message: 'Product deactivated successfully', data: $('Postgres: Soft Delete Product').first().json }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-delete-200",
+      "name": "Respond: Product Deleted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2000, 1460]
+    },
+
+    {
+      "parameters": {},
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 1560]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Format unhandled system error for admin notification ──────\nconst err = $input.first().json;\nreturn [{ json: {\n  workflow:   err.workflow?.name || 'Product Management',\n  node:       err.execution?.lastNodeExecuted || 'unknown',\n  error:      err.execution?.error?.message || 'Unknown error',\n  timestamp:  new Date().toISOString(),\n  executionId: err.execution?.id\n}}];"
+      },
+      "id": "code-format-error",
+      "name": "Code: Format System Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 1560]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/inventory/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'email', event: 'system_error', recipient: $env.ADMIN_EMAIL, subject: 'n8n Inventory Error: ' + $json.node, body: 'Error in workflow: ' + $json.workflow + '\\nNode: ' + $json.node + '\\nError: ' + $json.error + '\\nTime: ' + $json.timestamp }) }}",
+        "options": {}
+      },
+      "id": "http-notify-error",
+      "name": "HTTP: Trigger Error Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 1560]
+    }
+
+  ],
+
+  "connections": {
+    "Webhook: Create Product": {
+      "main": [[{ "node": "Code: Validate Create Input", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Create Input": {
+      "main": [[{ "node": "IF: Create Input Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Create Input Valid?": {
+      "main": [
+        [{ "node": "Respond: Validation Error",  "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Check SKU Exists",  "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Check SKU Exists": {
+      "main": [[{ "node": "IF: SKU Already Exists?", "type": "main", "index": 0 }]]
+    },
+    "IF: SKU Already Exists?": {
+      "main": [
+        [{ "node": "Respond: SKU Conflict",    "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Insert Product", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Insert Product": {
+      "main": [[{ "node": "Postgres: Log Product Created", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Log Product Created": {
+      "main": [[{ "node": "Respond: Product Created", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: List Products": {
+      "main": [[{ "node": "Code: Build List Query", "type": "main", "index": 0 }]]
+    },
+    "Code: Build List Query": {
+      "main": [
+        [{ "node": "Postgres: Fetch Products", "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Count Products", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Fetch Products": {
+      "main": [[{ "node": "Code: Format Product List", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Count Products": {
+      "main": [[{ "node": "Code: Format Product List", "type": "main", "index": 0 }]]
+    },
+    "Code: Format Product List": {
+      "main": [[{ "node": "Respond: Product List", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: Update Product": {
+      "main": [[{ "node": "Code: Validate Update Input", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Update Input": {
+      "main": [[{ "node": "IF: Update Input Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Update Input Valid?": {
+      "main": [
+        [{ "node": "Respond: Update Validation Error", "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Update Product",         "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Update Product": {
+      "main": [[{ "node": "IF: Product Found for Update?", "type": "main", "index": 0 }]]
+    },
+    "IF: Product Found for Update?": {
+      "main": [
+        [{ "node": "Postgres: Log Product Update",      "type": "main", "index": 0 }],
+        [{ "node": "Respond: Product Not Found (Update)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Log Product Update": {
+      "main": [[{ "node": "Respond: Product Updated", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: Delete Product": {
+      "main": [[{ "node": "Code: Validate Delete Input", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Delete Input": {
+      "main": [[{ "node": "IF: Delete Input Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Delete Input Valid?": {
+      "main": [
+        [{ "node": "Respond: Delete Validation Error",      "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Check Product & Active Orders", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Check Product & Active Orders": {
+      "main": [[{ "node": "IF: Product Found for Delete?", "type": "main", "index": 0 }]]
+    },
+    "IF: Product Found for Delete?": {
+      "main": [
+        [{ "node": "IF: Has Active Orders?",              "type": "main", "index": 0 }],
+        [{ "node": "Respond: Product Not Found (Delete)", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: Has Active Orders?": {
+      "main": [
+        [{ "node": "Respond: Cannot Delete (Has Orders)", "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Soft Delete Product",       "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Soft Delete Product": {
+      "main": [[{ "node": "Postgres: Log Product Deleted", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Log Product Deleted": {
+      "main": [[{ "node": "Respond: Product Deleted", "type": "main", "index": 0 }]]
+    },
+
+    "Error Trigger": {
+      "main": [[{ "node": "Code: Format System Error", "type": "main", "index": 0 }]]
+    },
+    "Code: Format System Error": {
+      "main": [[{ "node": "HTTP: Trigger Error Notification", "type": "main", "index": 0 }]]
+    }
+  },
+
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "01_product_management"
+  },
+  "pinData": {},
+  "versionId": "pm-workflow-v1-0",
+  "meta": { "instanceId": "local" },
+  "id": "workflow-product-management",
+  "tags": [{ "name": "inventory" }, { "name": "products" }]
+}

@@ -1,0 +1,625 @@
+{
+  "name": "02 - Order Processing",
+  "nodes": [
+
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inventory/orders",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-create-order",
+      "name": "Webhook: Create Order",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 200],
+      "webhookId": "inv-create-order-005"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate: Create Order ────────────────────────────────────\n// Expected body:\n// {\n//   customer_name:  string (required)\n//   customer_email: string (optional)\n//   notes:          string (optional)\n//   items: [\n//     { sku: string, quantity: integer }  (at least one item)\n//   ]\n// }\n\nconst body  = $input.first().json.body || {};\nconst errors = [];\n\nif (!body.customer_name || String(body.customer_name).trim() === '')\n  errors.push('customer_name is required');\n\nif (!body.items || !Array.isArray(body.items) || body.items.length === 0)\n  errors.push('items array is required and must not be empty');\n\nif (body.items && Array.isArray(body.items)) {\n  body.items.forEach((item, i) => {\n    if (!item.sku || String(item.sku).trim() === '')\n      errors.push(`items[${i}].sku is required`);\n    if (!item.quantity || isNaN(Number(item.quantity)) || Number(item.quantity) <= 0)\n      errors.push(`items[${i}].quantity must be a positive integer`);\n  });\n}\n\nif (errors.length > 0) {\n  return [{ json: { _error: true, statusCode: 400, error: 'Validation failed', details: errors }}];\n}\n\n// Generate order number: ORD-YYYYMMDD-HHMMSS-XXXX\nconst now  = new Date();\nconst pad  = n => String(n).padStart(2, '0');\nconst rand = Math.floor(Math.random() * 9000 + 1000);\nconst orderNumber = [\n  'ORD',\n  `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}`,\n  `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`,\n  rand\n].join('-');\n\nreturn [{ json: {\n  _error:         false,\n  order_number:   orderNumber,\n  customer_name:  String(body.customer_name).trim(),\n  customer_email: String(body.customer_email || '').trim(),\n  notes:          String(body.notes || '').trim(),\n  items: body.items.map(item => ({\n    sku:      String(item.sku).trim().toUpperCase(),\n    quantity: Math.floor(Number(item.quantity))\n  }))\n}}];"
+      },
+      "id": "code-validate-order",
+      "name": "Code: Validate Order Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 200]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-order-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-order-valid",
+      "name": "IF: Order Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error, details: $json.details }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-order-400",
+      "name": "Respond: Order Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 120]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  p.id         AS product_id,\n  p.sku,\n  p.name       AS product_name,\n  p.price      AS unit_price,\n  p.quantity   AS available_quantity,\n  p.is_active,\n  req.quantity AS requested_quantity,\n  CASE\n    WHEN NOT p.is_active          THEN 'inactive'\n    WHEN p.quantity < req.quantity THEN 'insufficient_stock'\n    ELSE 'ok'\n  END AS stock_status\nFROM (\n  SELECT\n    UNNEST($1::text[])    AS sku,\n    UNNEST($2::integer[]) AS quantity\n) req\nLEFT JOIN products p ON p.sku = req.sku",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Validate Order Input').first().json.items.map(i => i.sku),\n  $('Code: Validate Order Input').first().json.items.map(i => i.quantity)\n] }}"
+        }
+      },
+      "id": "pg-check-stock",
+      "name": "Postgres: Check Stock Availability",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 300],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Evaluate stock check results ─────────────────────────────\n// If any item is missing, inactive, or under-stocked → return error.\nconst rows = $input.all().map(i => i.json);\n\nconst issues = rows.filter(r => !r.product_id);\nconst notFound = issues.map(r => `SKU '${r.sku || '?'}' not found`);\n\nconst problems = rows.filter(r => r.stock_status !== 'ok');\nconst messages = [\n  ...notFound,\n  ...problems.map(r =>\n    r.stock_status === 'inactive'\n      ? `Product '${r.sku}' is no longer available`\n      : `Insufficient stock for '${r.sku}': available ${r.available_quantity}, requested ${r.requested_quantity}`\n  )\n];\n\nif (messages.length > 0) {\n  return [{ json: { _stock_ok: false, issues: messages, rows }}];\n}\n\nreturn [{ json: { _stock_ok: true, rows }}];"
+      },
+      "id": "code-evaluate-stock",
+      "name": "Code: Evaluate Stock Status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-stock-ok",
+              "leftValue": "={{ $json._stock_ok }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-stock-ok",
+      "name": "IF: Stock Sufficient?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 422, error: 'Order cannot be fulfilled', issues: $json.issues }) }}",
+        "options": { "responseCode": 422 }
+      },
+      "id": "respond-stock-fail",
+      "name": "Respond: Insufficient Stock",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 220]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO orders (order_number, customer_name, customer_email, status, notes)\nVALUES ($1, $2, $3, 'pending', $4)\nRETURNING id, order_number, status",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Validate Order Input').first().json.order_number,\n  $('Code: Validate Order Input').first().json.customer_name,\n  $('Code: Validate Order Input').first().json.customer_email,\n  $('Code: Validate Order Input').first().json.notes\n] }}"
+        }
+      },
+      "id": "pg-insert-order",
+      "name": "Postgres: Insert Order Header",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1560, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Build order items INSERT statement ───────────────────────\n// Constructs a multi-row INSERT for all order items.\n\nconst orderId  = $('Postgres: Insert Order Header').first().json.id;\nconst stockRows = $('Code: Evaluate Stock Status').first().json.rows;\n\n// Build the VALUES list for batch insert\nconst valuePlaceholders = [];\nconst params = [];\nlet idx = 1;\n\nfor (const row of stockRows) {\n  valuePlaceholders.push(\n    `($${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++})`\n  );\n  params.push(\n    orderId,\n    row.product_id,\n    row.sku,\n    row.product_name,\n    row.requested_quantity,\n    row.unit_price\n  );\n}\n\nconst query = `\n  INSERT INTO order_items\n    (order_id, product_id, sku, product_name, quantity, unit_price)\n  VALUES\n    ${valuePlaceholders.join(',\\n    ')}\n  RETURNING *\n`;\n\nreturn [{ json: { orderId, query, params }}];"
+      },
+      "id": "code-build-items-insert",
+      "name": "Code: Build Items INSERT",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 380]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}",
+        "options": {
+          "queryReplacement": "={{ $json.params }}"
+        }
+      },
+      "id": "pg-insert-order-items",
+      "name": "Postgres: Insert Order Items",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM fn_process_order($1::uuid)",
+        "options": {
+          "queryReplacement": "={{ [$('Code: Build Items INSERT').first().json.orderId] }}"
+        }
+      },
+      "id": "pg-process-order",
+      "name": "Postgres: Process Order (Atomic)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2220, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-order-success",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-order-success",
+      "name": "IF: Order Processed OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2440, 380]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 500, error: 'Order processing failed', detail: $json.message }) }}",
+        "options": { "responseCode": 500 }
+      },
+      "id": "respond-order-500",
+      "name": "Respond: Order Processing Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2660, 300]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Check if any items triggered low-stock alerts ────────────\nconst result        = $('Postgres: Process Order (Atomic)').first().json;\nconst lowStockItems = result.low_stock_products || [];\nconst orderId       = $('Code: Build Items INSERT').first().json.orderId;\nconst orderNumber   = $('Postgres: Insert Order Header').first().json.order_number;\n\nreturn [{ json: {\n  order_id:        orderId,\n  order_number:    orderNumber,\n  low_stock_items: typeof lowStockItems === 'string'\n    ? JSON.parse(lowStockItems) : lowStockItems,\n  has_low_stock:   Array.isArray(lowStockItems)\n    ? lowStockItems.length > 0\n    : JSON.parse(lowStockItems || '[]').length > 0\n}}];"
+      },
+      "id": "code-check-low-stock",
+      "name": "Code: Check Low Stock After Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2660, 460]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-has-low-stock",
+              "leftValue": "={{ $json.has_low_stock }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-has-low-stock",
+      "name": "IF: Low Stock Detected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2880, 460]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/inventory/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'slack', event: 'low_stock_after_order', subject: 'Low Stock Alert After Order ' + $json.order_number, body: 'The following items are running low after order ' + $json.order_number + ':\\n' + JSON.stringify($json.low_stock_items, null, 2), recipient: $env.SLACK_CHANNEL || '#inventory-alerts' }) }}",
+        "options": {}
+      },
+      "id": "http-low-stock-alert",
+      "name": "HTTP: Send Low Stock Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3100, 380]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  o.id, o.order_number, o.customer_name, o.customer_email,\n  o.status, o.total_amount, o.created_at,\n  jsonb_agg(jsonb_build_object(\n    'sku', oi.sku, 'product_name', oi.product_name,\n    'quantity', oi.quantity, 'unit_price', oi.unit_price, 'subtotal', oi.subtotal\n  )) AS items\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id\nWHERE o.id = $1\nGROUP BY o.id",
+        "options": {
+          "queryReplacement": "={{ [$('Code: Check Low Stock After Order').first().json.order_id] }}"
+        }
+      },
+      "id": "pg-fetch-created-order",
+      "name": "Postgres: Fetch Created Order",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3100, 540],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 201, message: 'Order created and confirmed successfully', data: $json }) }}",
+        "options": { "responseCode": 201 }
+      },
+      "id": "respond-order-201",
+      "name": "Respond: Order Created",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [3320, 540]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "inventory/orders",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-list-orders",
+      "name": "Webhook: List Orders",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 760],
+      "webhookId": "inv-list-orders-006"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Build query for listing orders with filters ───────────────\nconst q = $input.first().json.query || {};\nconst conditions = ['1=1'];\nconst params = [];\nlet idx = 1;\n\nif (q.status) {\n  conditions.push(`o.status = $${idx++}`);\n  params.push(String(q.status));\n}\nif (q.customer_email) {\n  conditions.push(`o.customer_email ILIKE $${idx++}`);\n  params.push(`%${q.customer_email}%`);\n}\nif (q.from_date) {\n  conditions.push(`o.created_at >= $${idx++}`);\n  params.push(q.from_date);\n}\nif (q.to_date) {\n  conditions.push(`o.created_at <= $${idx++}`);\n  params.push(q.to_date);\n}\n\nconst page  = Math.max(1, parseInt(q.page  || '1'));\nconst limit = Math.min(50, Math.max(1, parseInt(q.limit || '20')));\nconst offset = (page - 1) * limit;\nconst where  = conditions.join(' AND ');\n\nreturn [{ json: {\n  query: `SELECT o.*, COUNT(oi.id) AS item_count FROM orders o LEFT JOIN order_items oi ON oi.order_id = o.id WHERE ${where} GROUP BY o.id ORDER BY o.created_at DESC LIMIT ${limit} OFFSET ${offset}`,\n  countQuery: `SELECT COUNT(*) AS total FROM orders o WHERE ${where}`,\n  params, page, limit\n}}];"
+      },
+      "id": "code-build-orders-query",
+      "name": "Code: Build Orders Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 760]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}",
+        "options": { "queryReplacement": "={{ $json.params }}" }
+      },
+      "id": "pg-fetch-orders",
+      "name": "Postgres: Fetch Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 760],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $('Code: Build Orders Query').first().json.countQuery }}",
+        "options": { "queryReplacement": "={{ $('Code: Build Orders Query').first().json.params }}" }
+      },
+      "id": "pg-count-orders",
+      "name": "Postgres: Count Orders",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 880],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const orders = $('Postgres: Fetch Orders').all().map(i => i.json);\nconst total  = parseInt($('Postgres: Count Orders').first().json.total || 0);\nconst q      = $('Code: Build Orders Query').first().json;\n\nreturn [{ json: {\n  success: true, statusCode: 200,\n  data: {\n    orders,\n    pagination: { total, page: q.page, limit: q.limit, total_pages: Math.ceil(total / q.limit) }\n  }\n}}];"
+      },
+      "id": "code-format-orders",
+      "name": "Code: Format Orders Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 820]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-orders-200",
+      "name": "Respond: Order List",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1120, 820]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "inventory/orders/details",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-order-details",
+      "name": "Webhook: Order Details",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 1060],
+      "webhookId": "inv-order-details-007"
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM v_order_summary WHERE order_id = $1 OR order_number = $2",
+        "options": {
+          "queryReplacement": "={{ [\n  $input.first().json.query.id || null,\n  $input.first().json.query.order_number || null\n] }}"
+        }
+      },
+      "id": "pg-order-details",
+      "name": "Postgres: Fetch Order Details",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 1060],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-order-found",
+              "leftValue": "={{ $input.all().length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-order-found",
+      "name": "IF: Order Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 1060]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 200, data: $json }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-order-detail-200",
+      "name": "Respond: Order Details",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 1000]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: 404, error: 'Order not found' }) }}",
+        "options": { "responseCode": 404 }
+      },
+      "id": "respond-order-404",
+      "name": "Respond: Order Not Found",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 1120]
+    },
+
+    {
+      "parameters": {},
+      "id": "error-trigger-orders",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 1260]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const err = $input.first().json;\nreturn [{ json: {\n  workflow:    'Order Processing',\n  node:        err.execution?.lastNodeExecuted || 'unknown',\n  error:       err.execution?.error?.message || 'Unknown error',\n  timestamp:   new Date().toISOString(),\n  executionId: err.execution?.id\n}}];"
+      },
+      "id": "code-order-error",
+      "name": "Code: Format Order Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 1260]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_WEBHOOK_BASE_URL }}/webhook/inventory/notify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'email', event: 'order_system_error', recipient: $env.ADMIN_EMAIL, subject: 'Order Processing Error: ' + $json.node, body: 'Error: ' + $json.error + '\\nTime: ' + $json.timestamp }) }}",
+        "options": {}
+      },
+      "id": "http-order-error-notify",
+      "name": "HTTP: Notify Order Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 1260]
+    }
+  ],
+
+  "connections": {
+    "Webhook: Create Order": {
+      "main": [[{ "node": "Code: Validate Order Input", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Order Input": {
+      "main": [[{ "node": "IF: Order Input Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Order Input Valid?": {
+      "main": [
+        [{ "node": "Respond: Order Validation Error",  "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Check Stock Availability", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Check Stock Availability": {
+      "main": [[{ "node": "Code: Evaluate Stock Status", "type": "main", "index": 0 }]]
+    },
+    "Code: Evaluate Stock Status": {
+      "main": [[{ "node": "IF: Stock Sufficient?", "type": "main", "index": 0 }]]
+    },
+    "IF: Stock Sufficient?": {
+      "main": [
+        [{ "node": "Postgres: Insert Order Header", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Insufficient Stock",   "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Insert Order Header": {
+      "main": [[{ "node": "Code: Build Items INSERT", "type": "main", "index": 0 }]]
+    },
+    "Code: Build Items INSERT": {
+      "main": [[{ "node": "Postgres: Insert Order Items", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Insert Order Items": {
+      "main": [[{ "node": "Postgres: Process Order (Atomic)", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Process Order (Atomic)": {
+      "main": [[{ "node": "IF: Order Processed OK?", "type": "main", "index": 0 }]]
+    },
+    "IF: Order Processed OK?": {
+      "main": [
+        [{ "node": "Code: Check Low Stock After Order", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Order Processing Failed",  "type": "main", "index": 0 }]
+      ]
+    },
+    "Code: Check Low Stock After Order": {
+      "main": [[{ "node": "IF: Low Stock Detected?", "type": "main", "index": 0 }]]
+    },
+    "IF: Low Stock Detected?": {
+      "main": [
+        [{ "node": "HTTP: Send Low Stock Alert",  "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Fetch Created Order", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP: Send Low Stock Alert": {
+      "main": [[{ "node": "Postgres: Fetch Created Order", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Fetch Created Order": {
+      "main": [[{ "node": "Respond: Order Created", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: List Orders": {
+      "main": [[{ "node": "Code: Build Orders Query", "type": "main", "index": 0 }]]
+    },
+    "Code: Build Orders Query": {
+      "main": [
+        [{ "node": "Postgres: Fetch Orders", "type": "main", "index": 0 }],
+        [{ "node": "Postgres: Count Orders", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres: Fetch Orders": {
+      "main": [[{ "node": "Code: Format Orders Response", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Count Orders": {
+      "main": [[{ "node": "Code: Format Orders Response", "type": "main", "index": 0 }]]
+    },
+    "Code: Format Orders Response": {
+      "main": [[{ "node": "Respond: Order List", "type": "main", "index": 0 }]]
+    },
+
+    "Webhook: Order Details": {
+      "main": [[{ "node": "Postgres: Fetch Order Details", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Fetch Order Details": {
+      "main": [[{ "node": "IF: Order Found?", "type": "main", "index": 0 }]]
+    },
+    "IF: Order Found?": {
+      "main": [
+        [{ "node": "Respond: Order Details",   "type": "main", "index": 0 }],
+        [{ "node": "Respond: Order Not Found", "type": "main", "index": 0 }]
+      ]
+    },
+
+    "Error Trigger": {
+      "main": [[{ "node": "Code: Format Order Error", "type": "main", "index": 0 }]]
+    },
+    "Code: Format Order Error": {
+      "main": [[{ "node": "HTTP: Notify Order Error", "type": "main", "index": 0 }]]
+    }
+  },
+
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "workflow-order-processing"
+  },
+  "pinData": {},
+  "versionId": "op-workflow-v1-0",
+  "meta": { "instanceId": "local" },
+  "id": "workflow-order-processing",
+  "tags": [{ "name": "inventory" }, { "name": "orders" }]
+}

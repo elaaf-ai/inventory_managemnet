@@ -1,0 +1,350 @@
+{
+  "name": "04 - Notification Hub",
+  "nodes": [
+
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inventory/notify",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-notify",
+      "name": "Webhook: Receive Notification Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "inv-notify-010"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Validate: Notification payload ───────────────────────────\n// Expected body:\n// {\n//   type:      'email' | 'slack' | 'both'\n//   event:     string  (identifier, e.g. 'low_stock_alert')\n//   recipient: string  (email address OR slack channel)\n//   subject:   string  (required for email)\n//   body:      string  (message body, required)\n// }\n\nconst body   = $input.first().json.body || $input.first().json;\nconst errors = [];\n\nif (!body.type || !['email','slack','both'].includes(body.type))\n  errors.push('type must be \"email\", \"slack\", or \"both\"');\n\nif (!body.event || String(body.event).trim() === '')\n  errors.push('event identifier is required');\n\nif (!body.body || String(body.body).trim() === '')\n  errors.push('body (message content) is required');\n\nif ((body.type === 'email' || body.type === 'both') &&\n    (!body.subject || String(body.subject).trim() === ''))\n  errors.push('subject is required for email notifications');\n\nif (errors.length > 0) {\n  return [{ json: { _error: true, statusCode: 400, error: 'Validation failed', details: errors }}];\n}\n\nreturn [{ json: {\n  _error:    false,\n  type:      String(body.type).trim(),\n  event:     String(body.event).trim(),\n  recipient: String(body.recipient || '').trim(),\n  subject:   String(body.subject  || '').trim(),\n  body:      String(body.body).trim()\n}}];"
+      },
+      "id": "code-validate-notify",
+      "name": "Code: Validate Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-notify-error",
+              "leftValue": "={{ $json._error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-notify-valid",
+      "name": "IF: Notification Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: false, statusCode: $json.statusCode, error: $json.error, details: $json.details }) }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "respond-notify-400",
+      "name": "Respond: Notification Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [900, 200]
+    },
+
+    {
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "id": "rule-email",
+                    "leftValue": "={{ $json.type }}",
+                    "rightValue": "email",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Email"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "id": "rule-slack",
+                    "leftValue": "={{ $json.type }}",
+                    "rightValue": "slack",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Slack"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+                "conditions": [
+                  {
+                    "id": "rule-both",
+                    "leftValue": "={{ $json.type }}",
+                    "rightValue": "both",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Both"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "switch-notify-type",
+      "name": "Switch: Notification Channel",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [900, 380]
+    },
+
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.SMTP_FROM_EMAIL || 'inventory@company.com' }}",
+        "toEmail":   "={{ $json.recipient || $env.ADMIN_EMAIL }}",
+        "subject":   "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body + '\\n\\n---\\nThis is an automated message from the Inventory Management System.\\nDo not reply to this email.' }}",
+        "options": {}
+      },
+      "id": "email-send",
+      "name": "Email: Send Notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1120, 260],
+      "credentials": {
+        "smtp": { "id": "SMTP_CREDENTIAL_ID", "name": "SMTP Connection" }
+      }
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "={{ $json.recipient || $env.SLACK_CHANNEL || '#inventory-alerts' }}",
+        "text": "={{ '*' + $json.subject + '*\\n' + $json.body }}",
+        "otherOptions": {
+          "mrkdwn": true
+        }
+      },
+      "id": "slack-send",
+      "name": "Slack: Send Notification",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1120, 400],
+      "credentials": {
+        "slackApi": { "id": "SLACK_CREDENTIAL_ID", "name": "Slack API" }
+      }
+    },
+
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.SMTP_FROM_EMAIL || 'inventory@company.com' }}",
+        "toEmail":   "={{ $json.recipient || $env.ADMIN_EMAIL }}",
+        "subject":   "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body + '\\n\\n---\\nAutomated Inventory Management System.' }}",
+        "options": {}
+      },
+      "id": "email-send-both",
+      "name": "Email: Send (Both Mode)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1120, 520],
+      "credentials": {
+        "smtp": { "id": "SMTP_CREDENTIAL_ID", "name": "SMTP Connection" }
+      }
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "channel": "={{ $env.SLACK_CHANNEL || '#inventory-alerts' }}",
+        "text": "={{ '*' + $json.subject + '*\\n' + $json.body }}",
+        "otherOptions": {
+          "mrkdwn": true
+        }
+      },
+      "id": "slack-send-both",
+      "name": "Slack: Send (Both Mode)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1340, 520],
+      "credentials": {
+        "slackApi": { "id": "SLACK_CREDENTIAL_ID", "name": "Slack API" }
+      }
+    },
+
+    {
+      "parameters": {
+        "mode": "append",
+        "options": {}
+      },
+      "id": "merge-notifications",
+      "name": "Merge: Combine Notification Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1560, 380]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO notification_logs\n  (type, event, recipient, subject, body, status)\nVALUES ($1, $2, $3, $4, $5, 'sent')\nRETURNING id",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Validate Notification').first().json.type,\n  $('Code: Validate Notification').first().json.event,\n  $('Code: Validate Notification').first().json.recipient,\n  $('Code: Validate Notification').first().json.subject,\n  $('Code: Validate Notification').first().json.body\n] }}"
+        }
+      },
+      "id": "pg-log-notification",
+      "name": "Postgres: Log Notification",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 380],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, statusCode: 200, message: 'Notification sent successfully', log_id: $json.id }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-notify-200",
+      "name": "Respond: Notification Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2000, 380]
+    },
+
+    {
+      "parameters": {},
+      "id": "error-trigger-notify",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 700]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// ── Handle notification delivery failures ─────────────────────\n// When email/Slack fails (e.g. bad credentials, network issues),\n// this node logs the failure to the database so it can be retried\n// or investigated by an admin.\n\nconst err = $input.first().json;\nconst payload = $('Code: Validate Notification').first()?.json || {};\n\nreturn [{ json: {\n  type:          payload.type      || 'unknown',\n  event:         payload.event     || 'unknown',\n  recipient:     payload.recipient || 'unknown',\n  subject:       payload.subject   || 'unknown',\n  body:          payload.body      || 'unknown',\n  error_message: err.execution?.error?.message || 'Delivery failed',\n  timestamp:     new Date().toISOString()\n}}];"
+      },
+      "id": "code-notify-error",
+      "name": "Code: Capture Notification Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 700]
+    },
+
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO notification_logs\n  (type, event, recipient, subject, body, status, error_message)\nVALUES ($1, $2, $3, $4, $5, 'failed', $6)",
+        "options": {
+          "queryReplacement": "={{ [\n  $json.type,\n  $json.event,\n  $json.recipient,\n  $json.subject,\n  $json.body,\n  $json.error_message\n] }}"
+        }
+      },
+      "id": "pg-log-notify-failure",
+      "name": "Postgres: Log Notification Failure",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 700],
+      "credentials": {
+        "postgres": { "id": "POSTGRES_CREDENTIAL_ID", "name": "Inventory DB" }
+      }
+    }
+
+  ],
+
+  "connections": {
+    "Webhook: Receive Notification Request": {
+      "main": [[{ "node": "Code: Validate Notification", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate Notification": {
+      "main": [[{ "node": "IF: Notification Valid?", "type": "main", "index": 0 }]]
+    },
+    "IF: Notification Valid?": {
+      "main": [
+        [{ "node": "Respond: Notification Validation Error", "type": "main", "index": 0 }],
+        [{ "node": "Switch: Notification Channel",          "type": "main", "index": 0 }]
+      ]
+    },
+    "Switch: Notification Channel": {
+      "main": [
+        [{ "node": "Email: Send Notification",   "type": "main", "index": 0 }],
+        [{ "node": "Slack: Send Notification",   "type": "main", "index": 0 }],
+        [{ "node": "Email: Send (Both Mode)",    "type": "main", "index": 0 }]
+      ]
+    },
+    "Email: Send Notification": {
+      "main": [[{ "node": "Merge: Combine Notification Results", "type": "main", "index": 0 }]]
+    },
+    "Slack: Send Notification": {
+      "main": [[{ "node": "Merge: Combine Notification Results", "type": "main", "index": 1 }]]
+    },
+    "Email: Send (Both Mode)": {
+      "main": [[{ "node": "Slack: Send (Both Mode)", "type": "main", "index": 0 }]]
+    },
+    "Slack: Send (Both Mode)": {
+      "main": [[{ "node": "Merge: Combine Notification Results", "type": "main", "index": 2 }]]
+    },
+    "Merge: Combine Notification Results": {
+      "main": [[{ "node": "Postgres: Log Notification", "type": "main", "index": 0 }]]
+    },
+    "Postgres: Log Notification": {
+      "main": [[{ "node": "Respond: Notification Sent", "type": "main", "index": 0 }]]
+    },
+
+    "Error Trigger": {
+      "main": [[{ "node": "Code: Capture Notification Failure", "type": "main", "index": 0 }]]
+    },
+    "Code: Capture Notification Failure": {
+      "main": [[{ "node": "Postgres: Log Notification Failure", "type": "main", "index": 0 }]]
+    }
+  },
+
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "workflow-notification"
+  },
+  "pinData": {},
+  "versionId": "nh-workflow-v1-0",
+  "meta": { "instanceId": "local" },
+  "id": "workflow-notification",
+  "tags": [{ "name": "inventory" }, { "name": "notifications" }]
+}
